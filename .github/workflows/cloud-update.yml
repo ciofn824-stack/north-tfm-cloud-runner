@@ -25,8 +25,69 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  source-check:
+    if: github.event_name == 'schedule' && vars.AUTO_PUBLISH == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    outputs:
+      update-needed: ${{ steps.check.outputs.update-needed }}
+    steps:
+      - id: check
+        name: Compare official source with the published client
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import datetime
+          import email.utils
+          import json
+          import os
+          import urllib.request
+
+          source_url = f"https://www.transformice.com/Transformice.swf?north_gh_check={os.environ['GITHUB_RUN_ID']}"
+          api_url = f"https://north-tfm-api.ciofn824-30b.workers.dev/health?north_gh_check={os.environ['GITHUB_RUN_ID']}"
+          headers = {
+              "Cache-Control": "no-cache",
+              "User-Agent": "North-TFM-Auto-Update-Check/1.0",
+          }
+
+          def request(url, method):
+              req = urllib.request.Request(url, method=method, headers=headers)
+              with urllib.request.urlopen(req, timeout=20) as response:
+                  return response
+
+          with request(source_url, "HEAD") as source:
+              live_size = int(source.headers.get("Content-Length", "0"))
+              modified_raw = source.headers.get("Last-Modified", "")
+          with request(api_url, "GET") as health_response:
+              health = json.load(health_response)
+
+          metadata = (health.get("current_client") or {}).get("customMetadata") or {}
+          verified_raw = metadata.get("source_verified_at") or metadata.get("uploaded_at") or ""
+          try:
+              modified_at = email.utils.parsedate_to_datetime(modified_raw)
+              verified_at = datetime.datetime.fromisoformat(verified_raw.replace("Z", "+00:00"))
+          except (TypeError, ValueError) as exc:
+              raise SystemExit("Could not read trusted source timestamps; refusing to publish.") from exc
+
+          expected_size = int(metadata.get("official_size") or 0)
+          if not health.get("ok") or live_size < 250000:
+              raise SystemExit("Official source or published-client health check failed.")
+
+          changed_by_time = modified_at > verified_at + datetime.timedelta(seconds=1)
+          changed_by_size = expected_size < 250000 or live_size != expected_size
+          update_needed = changed_by_time or changed_by_size
+          print(f"Official size={live_size}; published source size={expected_size}; changed={update_needed}")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              output.write(f"update-needed={'true' if update_needed else 'false'}\n")
+          PY
+
   build:
-    if: github.event_name == 'workflow_dispatch' || vars.AUTO_PUBLISH == 'true'
+    needs: source-check
+    if: >-
+      always() &&
+      (github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'schedule' && vars.AUTO_PUBLISH == 'true' &&
+      needs.source-check.outputs.update-needed == 'true'))
     runs-on: windows-latest
     timeout-minutes: 12
     outputs:
