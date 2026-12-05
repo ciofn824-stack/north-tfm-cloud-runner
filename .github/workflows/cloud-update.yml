@@ -122,6 +122,7 @@ jobs:
 
   verify-and-publish:
     needs: build
+    if: always() && needs.build.result == 'success' && needs.build.outputs.artifact-id != ''
     runs-on: ubuntu-latest
     timeout-minutes: 6
     permissions:
